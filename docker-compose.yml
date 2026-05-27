@@ -1,0 +1,124 @@
+version: '3.8'
+
+services:
+  # Database backend
+  postgres:
+    image: postgres:15-alpine
+    container_name: scanner-postgres
+    environment:
+      POSTGRES_DB: scanner
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d scanner"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Caching service
+  redis:
+    image: redis:7-alpine
+    container_name: scanner-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Message queue event broker
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.3.0
+    container_name: scanner-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+
+  kafka:
+    image: confluentinc/cp-kafka:7.3.0
+    container_name: scanner-kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server kafka:29092 --list || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  # REST & WebSocket API service
+  core-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: uvicorn services.core_api.main:app --host 0.0.0.0 --port 8000
+    container_name: scanner-core-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/scanner
+      - REDIS_URL=redis://redis:6379/0
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - JWT_SECRET=prod-secret-blockchain-security-key-2026
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - VLLM_URL=http://vllm-service:8000/v1/chat/completions
+
+  # Scanner Worker Orchestrator
+  scanner-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: python -c "import asyncio; from services.scanner.main import ScanWorkerOrchestrator; orchestrator = ScanWorkerOrchestrator(); asyncio.run(orchestrator.start()); asyncio.get_event_loop().run_forever()"
+    container_name: scanner-worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/scanner
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+      - FORK_RPC_URL=http://anvil-node:8545
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - VLLM_URL=http://vllm-service:8000/v1/chat/completions
+
+  # Real-time Blockchain Monitor
+  monitor-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: python -c "import asyncio; from services.monitoring.tracker import BlockchainMonitor; monitor = BlockchainMonitor(); asyncio.run(monitor.start()); asyncio.get_event_loop().run_forever()"
+    container_name: scanner-monitor
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:29092
+
+volumes:
+  postgres_data:
+  redis_data:
